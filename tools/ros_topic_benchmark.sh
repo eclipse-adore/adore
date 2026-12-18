@@ -36,6 +36,7 @@ ROS_BENCHMARK_SCENARIO=${ROS_BENCHMARK_SCENARIO:-"simulation_test.launch.py"}
 ROS_BENCHMARK_MIN_RATE=${ROS_BENCHMARK_MIN_RATE:-10}
 ROS_BENCHMARK_MAX_JITTER=${ROS_BENCHMARK_MAX_JITTER:-0.04}
 ROS_BENCHMARK_MAX_STD=${ROS_BENCHMARK_MAX_STD:-0.014}
+ROS_BENCHMARK_SOURCE=${ROS_BENCHMARK_SOURCE:-topic_hz}
 
 # Colors for output
 RED='\033[0;31m'
@@ -63,6 +64,7 @@ cleanup() {
         kill $SCENARIO_PID 2>/dev/null || true
         wait $SCENARIO_PID 2>/dev/null || true
     fi
+    rm -f "$PULSE_LOG"
 }
 
 # Set trap for cleanup on exit
@@ -128,10 +130,32 @@ if [ ! -f "$SCENARIO_PATH" ] && [ ! -f "${SCENARIO_PATH}.launch.py" ] && [ ! -f 
     exit 1
 fi
 
+# With ros2_pulse the scenario is launched with a library preloaded that counts messages inside
+# the nodes, so no extra subscriber is needed. https://github.com/TanayK07/ros2_pulse
+SCENARIO_ENV=()
+if [ "$ROS_BENCHMARK_SOURCE" = "ros2_pulse" ]; then
+    if PULSE_PREFIX=$(ros2 pkg prefix ros2_pulse 2>/dev/null); then
+        PULSE_LOG=$(mktemp)
+        SCENARIO_ENV=(env
+            "LD_PRELOAD=${PULSE_PREFIX}/lib/libros2_pulse.so${LD_PRELOAD:+:$LD_PRELOAD}"
+            "ROS_TOPIC_STATS_OUTPUT_FILE=${PULSE_LOG}"
+            ROS_TOPIC_STATS_FORMAT=jsonl
+            ROS_TOPIC_STATS_JITTER=1
+            ROS_TOPIC_STATISTICS_PUBLISH_PERIOD=1)
+    else
+        print_warning "ros2_pulse is not installed (ros-${ROS_DISTRO}-ros2-pulse), using ros2 topic hz"
+        ROS_BENCHMARK_SOURCE="topic_hz"
+    fi
+elif [ "$ROS_BENCHMARK_SOURCE" != "topic_hz" ]; then
+    print_error "ROS_BENCHMARK_SOURCE must be topic_hz or ros2_pulse, got: $ROS_BENCHMARK_SOURCE"
+    exit 1
+fi
+
 print_info "Starting ROS2 Message Benchmark"
 print_info "Topic: $ROS_BENCHMARK_TOPIC"
 print_info "Scenario: $ROS_BENCHMARK_SCENARIO"
 print_info "Scenario Path: $SCENARIO_PATH"
+print_info "Source: $ROS_BENCHMARK_SOURCE"
 print_info "Benchmark Thresholds:"
 print_info "  Min Rate: ${ROS_BENCHMARK_MIN_RATE} Hz"
 print_info "  Max Jitter: ${ROS_BENCHMARK_MAX_JITTER}s"
@@ -140,12 +164,12 @@ print_info "  Max Std Dev: ${ROS_BENCHMARK_MAX_STD}s"
 # Launch the scenario in background with no output
 print_info "Launching scenario in background..."
 if [ -f "${SCENARIO_PATH}.launch.py" ]; then
-    ros2 launch "${SCENARIO_PATH}.launch.py" > /dev/null 2>&1 &
+    "${SCENARIO_ENV[@]}" ros2 launch "${SCENARIO_PATH}.launch.py" > /dev/null 2>&1 &
 elif [ -f "${SCENARIO_PATH}.launch" ]; then
-    ros2 launch "${SCENARIO_PATH}.launch" > /dev/null 2>&1 &
+    "${SCENARIO_ENV[@]}" ros2 launch "${SCENARIO_PATH}.launch" > /dev/null 2>&1 &
 else
     # Assume it's a Python launch file without extension
-    ros2 launch "$SCENARIO_PATH" > /dev/null 2>&1 &
+    "${SCENARIO_ENV[@]}" ros2 launch "$SCENARIO_PATH" > /dev/null 2>&1 &
 fi
 
 SCENARIO_PID=$!
@@ -163,7 +187,7 @@ fi
 
 # Check if topic exists first
 print_info "Checking if topic exists: $ROS_BENCHMARK_TOPIC"
-if ! ros2 topic list | grep -q "^${ROS_BENCHMARK_TOPIC}$"; then
+if [ "$ROS_BENCHMARK_SOURCE" = "topic_hz" ] && ! ros2 topic list | grep -q "^${ROS_BENCHMARK_TOPIC}$"; then
     print_error "Topic $ROS_BENCHMARK_TOPIC is not available"
     print_info "Available topics:"
     ros2 topic list
@@ -171,12 +195,12 @@ if ! ros2 topic list | grep -q "^${ROS_BENCHMARK_TOPIC}$"; then
 fi
 
 # Wait for topic to start publishing with retry logic
-if ! wait_for_topic_publishing "$ROS_BENCHMARK_TOPIC" "$TOPIC_READY_TIMEOUT"; then
+if [ "$ROS_BENCHMARK_SOURCE" = "topic_hz" ] && ! wait_for_topic_publishing "$ROS_BENCHMARK_TOPIC" "$TOPIC_READY_TIMEOUT"; then
     print_error "Topic $ROS_BENCHMARK_TOPIC failed to start publishing"
     exit 1
 fi
 
-# Run ros2 topic hz and capture output
+# Run the measurement and capture output
 print_info "Starting benchmark on topic: $ROS_BENCHMARK_TOPIC"
 print_info "Benchmark duration: ${BENCHMARK_DURATION} seconds"
 
@@ -184,17 +208,26 @@ print_info "Benchmark duration: ${BENCHMARK_DURATION} seconds"
 TEMP_OUTPUT=$(mktemp)
 trap "rm -f $TEMP_OUTPUT; cleanup" EXIT
 
-# Run ros2 topic hz with timeout
-timeout ${BENCHMARK_DURATION} ros2 topic hz "$ROS_BENCHMARK_TOPIC" > "$TEMP_OUTPUT" 2>&1 || {
-    exit_code=$?
-    if [ $exit_code -eq 124 ]; then
-        print_info "Benchmark completed (timeout reached)"
-    else
-        print_error "ros2 topic hz failed with exit code: $exit_code"
+if [ "$ROS_BENCHMARK_SOURCE" = "ros2_pulse" ]; then
+    if ! python3 "${SCRIPT_DIRECTORY}/ros2_pulse_topic_rate.py" "$PULSE_LOG" "$ROS_BENCHMARK_TOPIC" \
+            --duration "$BENCHMARK_DURATION" --timeout "$TOPIC_READY_TIMEOUT" > "$TEMP_OUTPUT" 2>&1; then
+        print_error "Reading the topic rate from ros2_pulse failed"
         cat "$TEMP_OUTPUT"
         exit 1
     fi
-}
+else
+    # Run ros2 topic hz with timeout
+    timeout ${BENCHMARK_DURATION} ros2 topic hz "$ROS_BENCHMARK_TOPIC" > "$TEMP_OUTPUT" 2>&1 || {
+        exit_code=$?
+        if [ $exit_code -eq 124 ]; then
+            print_info "Benchmark completed (timeout reached)"
+        else
+            print_error "ros2 topic hz failed with exit code: $exit_code"
+            cat "$TEMP_OUTPUT"
+            exit 1
+        fi
+    }
+fi
 
 # Check if the output indicates the topic stopped publishing during the benchmark
 if grep -q "WARNING.*does not appear to be published yet" "$TEMP_OUTPUT"; then
